@@ -1,0 +1,2 @@
+obj-m := acceldev.o
+acceldev-y := acceldev_main.o acceldev_ioctl.o device_commands.o interrupts.o buffer_mm.o

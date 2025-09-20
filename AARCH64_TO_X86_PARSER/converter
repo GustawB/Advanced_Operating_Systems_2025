@@ -1,0 +1,754 @@
+#!/usr/bin/env python3
+
+import struct
+
+import keystone
+from capstone import *
+from keystone import *
+import lief
+import sys
+
+__AARCH64_SYMTAB = []
+__AARCH64_SECTION_NAMES = []
+__X86_SYMTAB = []
+__X86_SECTIONS = {}
+__REL_TABLE = {}
+__SYMBOLS_TO_SECTIONS = {}
+__ADDR_TO_SYMBOLS_PER_SECTION = {}
+__LAST_LOCAL_SYM = 0
+
+__SYMTAB_ENTRY_SIZE = 24
+__RELA_ENTRY_SIZE = 24
+
+
+def rel_type_map(relocation: str) -> int:
+    match relocation:
+        case 'R_X86_64_64':
+            return 1
+        case 'R_X86_64_PC32':
+            return 2
+        case 'R_X86_64_32':
+            return 10
+        case _:
+            raise Exception('Unknown relocation type %s' % relocation)
+
+
+def register_mapping(reg: str) -> (str, bool):
+    if reg == 'sp':
+        return 'rsp', True
+
+    prefix = reg[0]
+    aarch64_reg = reg[1:]
+    b_is_64 = False
+
+    match aarch64_reg:
+        case '0':
+            x86_reg = 'di'
+        case '1':
+            x86_reg = 'si'
+        case '2':
+            x86_reg = 'dx'
+        case '3':
+            x86_reg = 'cx'
+        case '4':
+            x86_reg = 'r8'
+        case '5':
+            x86_reg = 'r9'
+        case '9':
+            x86_reg = 'ax'
+        case '10':
+            x86_reg = '10'
+        case '19':
+            x86_reg = 'bx'
+        case '20':
+            x86_reg = 'r12'
+        case '21':
+            x86_reg = 'r13'
+        case '22':
+            x86_reg = 'r14'
+        case '23':
+            x86_reg = 'r15'
+        case '29':
+            x86_reg = 'bp'
+        case 'sp':
+            x86_reg = 'sp'
+        case 'zr':
+            x86_reg = '0x0'
+        case _:
+            raise Exception('unknown register %s' % reg)
+
+    if prefix == 'x':
+        if x86_reg != '0x0':
+            if x86_reg[0] != 'r':
+                x86_reg = 'r' + x86_reg
+        b_is_64 = True
+    elif prefix == 'w':
+        if x86_reg != '0x0':
+            if x86_reg[0] != 'r':
+                x86_reg = 'e' + x86_reg
+            else:
+                x86_reg = x86_reg + 'd'
+    else:
+        raise Exception('unknown register %s' % reg)
+
+    return x86_reg, b_is_64
+
+
+def jump_mapping(cond: str) -> str:
+    match cond:
+        case 'eq':
+            return 'je'
+        case 'ne':
+            return 'jne'
+        case 'hs':
+            return 'jae'
+        case 'lo':
+            return 'jb'
+        case 'mi':
+            return 'js'
+        case 'pl':
+            return 'jns'
+        case 'vs':
+            return 'jo'
+        case 'vc':
+            return 'jno'
+        case 'hi':
+            return 'ja'
+        case 'ls':
+            return 'jbe'
+        case 'ge':
+            return 'jge'
+        case 'lt':
+            return 'jl'
+        case 'gt':
+            return 'jg'
+        case 'le':
+            return 'jle'
+        case _:
+            raise Exception('unknown condition %s' % cond)
+
+
+# Defines the symbol table entry
+class SymtabEntry:
+    def __init__(self, name: str, entry_type: str, size: int, info: int, value: int, other: int, shndx: int):
+        self.name = name
+        self.type = entry_type
+        self.size = size
+        self.info = info
+        self.value = value
+        self.other = other
+        self.shndx = shndx
+
+
+# class representing any section that is being de- and re-assembled (e.g. '.text')
+class AsmSection:
+    def __init__(self, name: str, code: memoryview):
+        self.name = name
+        self.code = code
+        self.ccdict = {}
+        self.aarch64_byte_counter = 0
+        self.x86_byte_counter = 0
+
+# Relocation entries
+class RelEntry:
+    def __init__(self, offset: int, rel_type: str, sym_name: str, addend: int, symtab_idx: int):
+        self.offset = offset
+        self.rel_type = rel_type
+        self.sym_name = sym_name
+        self.addend = addend
+        self.symtab_idx = symtab_idx
+
+
+class SymbolToSection:
+    def __init__(self, name: str, section: str, addr: int, sym_type: str):
+        self.name = name
+        self.section = section
+        self.addr = addr
+        self.size = 0
+        self.type = sym_type
+
+
+"""
+https://www.felixcloutier.com/x86/call
+Gotta love asm. Call imm32 is relative, not absolute, hence for calls we need to manually specify the encoding.
+"""
+def encode_x86_instr(instr: bytes, offset: int, section: AsmSection, kengine: keystone.Ks, is_call:bool=False) -> int:
+    if not is_call:
+        enc, _ = kengine.asm(instr)
+    else:
+        enc = [232, 255, 255, 255, 127]
+    res = len(enc)
+    section.ccdict[section.x86_byte_counter + offset] = enc
+    return res
+
+
+def parse_prologue(prologue: CsInsn, section: AsmSection, kengine: keystone.Ks) -> int:
+    operands = prologue.op_str
+    shift = int(operands.split('x29, x30, [sp, #-')[1][:-2], 16)
+    res = encode_x86_instr(b"push rbp", 0, section, kengine)
+    res += encode_x86_instr(b"mov rbp, rsp", res, section, kengine)
+    res += encode_x86_instr(b"sub rsp, " + str(hex(shift)).encode(), res, section, kengine)
+    return res
+
+
+def parse_epilogue(section: AsmSection, kengine: keystone.Ks) -> int:
+    res = encode_x86_instr(b"mov rax, rdi", 0, section, kengine)
+    res += encode_x86_instr(b"leave", res, section, kengine)
+    res += encode_x86_instr(b"ret", res, section, kengine)
+    return res
+
+
+def size_qualifier(b_is_64: bool) -> str:
+    if b_is_64:
+        return 'QWORD PTR'
+    else:
+        return 'DWORD PTR'
+
+
+# Helper for encapsulating common logic of parsing ldr and str instructions.
+def __parse_str_ldr(line: CsInsn) -> (str, str):
+    operands = line.op_str.split(', ')
+    x86_reg, b_is_64 = register_mapping(operands[0])
+    sq = size_qualifier(b_is_64)
+    if len(operands) > 2:
+        base, _ = register_mapping(operands[1][1:])
+        disp = operands[2][1:]
+        sec_operand = sq + ' [' + base + '+' + disp  # disp contains ]
+    else:
+        base, _ = register_mapping(operands[1][1:-1])
+        sec_operand = sq + ' [' + base + ']'
+    return x86_reg, sec_operand
+
+def parse_ldr(line: CsInsn, section: AsmSection, kengine: keystone.Ks) -> int:
+    x86_reg, sec_operand = __parse_str_ldr(line)
+    res = encode_x86_instr(b"mov " + x86_reg.encode() + b", " + sec_operand.encode(), 0, section, kengine)
+    return res
+
+
+def parse_str(line: CsInsn, section: AsmSection, kengine: keystone.Ks) -> int:
+    x86_reg, sec_operand = __parse_str_ldr(line)
+    res = encode_x86_instr(b"mov " + sec_operand.encode() + b", " + x86_reg.encode(), 0, section, kengine)
+    return res
+
+
+def parse_mov_cmp(line: CsInsn, section: AsmSection, kengine: keystone.Ks) -> int:
+    operands = line.op_str.split(', ')
+    x86_reg, b_is_64 = register_mapping(operands[0])
+    if operands[1][0] == '#':  # immediate
+        res = encode_x86_instr(line.mnemonic.encode() + b" " + x86_reg.encode() + b", "
+                               + operands[1][1:].encode(), 0,
+                               section, kengine)
+    else:
+        x86_operand, _ = register_mapping(operands[1])
+        res = encode_x86_instr(line.mnemonic.encode() + b" " + x86_reg.encode() + b", " + x86_operand.encode(), 0,
+                               section, kengine)
+    return res
+
+
+# This one is fun; it is the first instruction with relocation.
+def parse_adrp(line: CsInsn, section: AsmSection, kengine: keystone.Ks) -> int:
+    operands = line.op_str.split(', ')
+    x86_reg, _ = register_mapping(operands[0])
+    # Second operand is immediate
+    immediate = int(operands[1][1:], 16)
+    addr = hex(line.address + immediate)
+    res = encode_x86_instr(b"lea " + x86_reg.encode() + b", [rip + 0x7fffffff]", 0, section, kengine)
+
+    code = bytes(section.ccdict[section.x86_byte_counter])
+    md = Cs(CS_ARCH_X86, CS_MODE_64)
+    md.detail = True  # Enable instruction details
+    disp_offset = next(md.disasm(code, 0x0)).disp_offset
+    __REL_TABLE[section.name][addr].rel_type = 'R_X86_64_PC32'
+    __REL_TABLE[section.name][addr].offset = section.x86_byte_counter + disp_offset
+    __REL_TABLE[section.name][addr].addend -= 4
+
+    res += encode_x86_instr(b"and " + x86_reg.encode() + b", ~0xfff", res, section, kengine)
+    return res
+
+# Helper for parsing add instruction. It performs operations
+# based on the type of operands.
+def __add_handler(line: CsInsn, op_0: str, op_2: str, b_is_64: bool, offset: int,
+                section: AsmSection, kengine: keystone.Ks) -> int:
+    res = offset
+    if op_2[0] == '#' and section.name in __REL_TABLE and hex(line.address) in __REL_TABLE[section.name] and \
+            __REL_TABLE[section.name][hex(line.address)].rel_type == 'AARCH64_ADD_ABS_LO12_NC':
+        if b_is_64:
+            tmp = 'r11'
+        else:
+            tmp = 'r11d'
+        res += encode_x86_instr(b"mov " + tmp.encode() + b", 0x7fffffff", res, section, kengine)
+
+        code = bytes(section.ccdict[section.x86_byte_counter + offset])
+        md = Cs(CS_ARCH_X86, CS_MODE_64)
+        md.detail = True  # Enable instruction details
+        disp_offset = next(md.disasm(code, 0x0)).imm_offset
+        __REL_TABLE[section.name][hex(line.address)].rel_type = 'R_X86_64_32'
+        __REL_TABLE[section.name][hex(line.address)].offset = section.x86_byte_counter + disp_offset
+
+        res += encode_x86_instr(b"and " + tmp.encode() + b", 0xfff", res, section, kengine)
+        res += encode_x86_instr(b"add " + op_0.encode() + b", " + tmp.encode(), res, section, kengine)
+        return res
+    else:
+        op_2_parsed = op_2
+        if op_2[0] == '#':
+            op_2_parsed = op_2[1:]
+        res += encode_x86_instr(b"add " + op_0.encode() + b", " + op_2_parsed.encode(), res, section, kengine)
+    return res
+
+
+def parse_add(line: CsInsn, section: AsmSection, kengine: keystone.Ks) -> int:
+    operands = line.op_str.split(', ')
+    # https://developer.arm.com/documentation/ddi0602/2024-12/Base-Instructions/ADD--extended-register---Add-extended-and-scaled-register-?lang=en
+    x86_reg_0, b_is_64 = register_mapping(operands[0])
+    x86_reg_1, _ = register_mapping(operands[1])
+
+    if operands[2][0] == '#':  # immediate
+        x86_op_2 = operands[2]
+    else:  # register
+        x86_op_2, _ = register_mapping(operands[2])
+    if x86_reg_0 == x86_reg_1:
+        res = __add_handler(line, x86_reg_0, x86_op_2, b_is_64, 0, section, kengine)
+    elif x86_reg_0 == x86_op_2:
+        res = encode_x86_instr(b"add " + x86_reg_0.encode() + b", " + x86_reg_1.encode(), 0, section, kengine)
+    else:
+        res = encode_x86_instr(b"mov " + x86_reg_0.encode() + b", " + x86_reg_1.encode(), 0, section, kengine)
+        res += __add_handler(line, x86_reg_0, x86_op_2, b_is_64, res, section, kengine)
+    return res
+
+
+def parse_bl(line: CsInsn, section: AsmSection, kengine: keystone.Ks) -> int:
+    res = encode_x86_instr(b"call 0x0", 0, section, kengine, True)
+
+    code = bytes(section.ccdict[section.x86_byte_counter])
+    md = Cs(CS_ARCH_X86, CS_MODE_64)
+    md.detail = True
+    disp_offset = next(md.disasm(code, 0x0)).imm_offset
+    __REL_TABLE[section.name][hex(line.address)].offset = section.x86_byte_counter + disp_offset
+    __REL_TABLE[section.name][hex(line.address)].rel_type = 'R_X86_64_PC32'
+    __REL_TABLE[section.name][hex(line.address)].addend -= 4
+
+    res += encode_x86_instr(b"mov rdi, rax", res, section, kengine)
+    return res
+
+
+def preparse_jmps(line: CsInsn, section: AsmSection, kengine: keystone.Ks) -> int:
+    # This may be controversial; I enforce that every jump is 32-bit.
+    tmp_jmp_addr = "0x7fffffff"
+    if line.mnemonic == 'b':
+        res = encode_x86_instr(b"jmp " + tmp_jmp_addr.encode(), 0, section, kengine)
+    else:
+        cond = line.mnemonic[2:]
+        x86_cond = jump_mapping(cond)
+        res = encode_x86_instr(x86_cond.encode() + b" " + tmp_jmp_addr.encode(), 0, section, kengine)
+    return res
+
+
+def parse_jmps(line: CsInsn, section: AsmSection, addr_dict: dict[str, int]) -> None:
+    enc_len = len(section.ccdict[addr_dict[hex(line.address)]])
+    aarch_jmp_addr = line.op_str[1:]
+    x86_jmp_addr = addr_dict[aarch_jmp_addr]
+    x86_curr_addr = addr_dict[hex(line.address)]
+    enc = []
+    offset = x86_jmp_addr - x86_curr_addr - enc_len
+    if offset >= 0:
+        offset = hex(offset)[2:]
+    else:
+        offset = hex((2 << 31) - abs(offset))[2:]
+
+    while len(offset) > 0:
+        tmp = offset[:2]
+        offset = offset[2:]
+        if len(tmp) != 2:
+            tmp = '0' + tmp # fill to 2 bytes
+        enc.append(int(tmp, 16))
+    enc = list(reversed(enc))
+    if len(enc) < 4:
+        enc += [0] * (4 - len(enc)) # fill to 4 bytes/32 bits
+    past_encoding = section.ccdict[addr_dict[hex(line.address)]][:-4]
+    past_encoding.extend(enc)
+    section.ccdict[addr_dict[hex(line.address)]] = past_encoding
+
+
+def run_section_convertion(section: AsmSection) -> bool:
+    # Initialize disassembler
+    md = Cs(CS_ARCH_ARM64, CS_MODE_ARM)
+    code = md.disasm(section.code, 0x0)
+    ks = keystone.Ks(KS_ARCH_X86, KS_MODE_64)
+    b_is_function = False
+    func_beg = -1
+    arch_to_x86_addr = {}
+    for line in code:
+        arch_to_x86_addr[hex(line.address)] = section.x86_byte_counter
+        if line.mnemonic == 'stp':
+            b_is_function = True
+            smb_name = __ADDR_TO_SYMBOLS_PER_SECTION[section.name][line.address]
+            if smb_name in __SYMBOLS_TO_SECTIONS[section.name]:
+                smb = __SYMBOLS_TO_SECTIONS[section.name][smb_name]
+                smb.addr = section.x86_byte_counter
+                func_beg = section.x86_byte_counter
+            next(code)  # used to skip instruction in generator
+            section.x86_byte_counter += parse_prologue(line, section, ks)
+        elif line.mnemonic == 'ldp':
+            next(code)  # used to skip instruction in generator
+            section.x86_byte_counter += parse_epilogue(section, ks)
+            smb_name = __ADDR_TO_SYMBOLS_PER_SECTION[section.name][func_beg]
+            if smb_name in __SYMBOLS_TO_SECTIONS[section.name]:
+                smb = __SYMBOLS_TO_SECTIONS[section.name][smb_name]
+                smb.size = section.x86_byte_counter - func_beg
+                func_beg = -1
+        elif func_beg != -1:
+            if line.mnemonic == 'str':
+                section.x86_byte_counter += parse_str(line, section, ks)
+            elif line.mnemonic == 'ldr':
+                section.x86_byte_counter += parse_ldr(line, section, ks)
+            elif line.mnemonic in ['mov', 'cmp']:
+                section.x86_byte_counter += parse_mov_cmp(line, section, ks)
+            elif line.mnemonic == 'adrp':
+                section.x86_byte_counter += parse_adrp(line, section, ks)
+            elif line.mnemonic == 'add':
+                section.x86_byte_counter += parse_add(line, section, ks)
+            elif line.mnemonic == 'bl':
+                section.x86_byte_counter += parse_bl(line, section, ks)
+            elif line.mnemonic == 'b' or line.mnemonic.startswith('b.'):  # one check for all jmp instructions
+                section.x86_byte_counter += preparse_jmps(line, section, ks)
+        else: # stuff outside of functions; just append it
+            line_separate_bytes = [l for l in line.bytes]
+            section.ccdict[section.x86_byte_counter] = line_separate_bytes
+            section.x86_byte_counter += len(line_separate_bytes)
+
+    # Second pass for resolving jmp instructions (now we have the x86 addresses)
+    code = md.disasm(section.code, 0x0)  # Recreate generator
+    for line in code:
+        if line.mnemonic == 'b' or line.mnemonic[:2] == 'b.':
+            parse_jmps(line, section, arch_to_x86_addr)
+    return b_is_function
+
+
+def parse_sections(elf_bin: lief.ELF.Binary) -> (list[lief.ELF.Section], list[str], dict[str, int]):
+    clean_sctns = []
+    sctns_names = []
+    # Ok, I will be deleting some sections, hence the symbol table layout will be different;
+    # Below I define a simple mapping for names:
+    sctn_to_ndx = {}
+    for section in elf_bin.sections:
+        __AARCH64_SECTION_NAMES.append(section.name)
+        if section.name != '.note.gnu.property' and not section.name.endswith('.eh_frame'):
+            clean_sctns.append(section)
+            sctn_to_ndx[section.name] = len(clean_sctns) - 1
+        sctns_names.append(section.name)
+    return clean_sctns, sctns_names, sctn_to_ndx
+
+
+def __create_symtab_entry(symbol: lief.ELF.Symbol) -> SymtabEntry:
+    if symbol.name == '':
+        entry = SymtabEntry(section_names[symbol.shndx], symbol.type.name, symbol.size, symbol.information,
+                            symbol.value,
+                            symbol.other, symbol.shndx)
+    else:
+        entry = SymtabEntry(symbol.name, symbol.type.name, symbol.size, symbol.information, symbol.value, symbol.other,
+                            symbol.shndx)
+    return entry
+
+
+def parse_symtab(symbols: [lief.ELF.Symbol], sect_ndx: dict[str, int]) -> None:
+    sym_entr = SymtabEntry(
+        '.symtab',
+        'SECTION',
+        0,
+        3,  # (0x3 & 0xf),
+        0,
+        0,  # default visibility
+        sect_ndx['.symtab']  # section index
+    )
+
+    # At least in the provided example, symtab is not in the symtab in the aarch file,
+    # while it is present in the x86 one; Additionally, according to Sun's linker and libs guide,
+    # LOCAL symbols precede GLOBAL ones. Hence, this flag; we will use it to add the symtab section
+    # as the last LOCAL symbol.
+    global __LAST_LOCAL_SYM
+    b_was_symtab_added = False
+    for symbol in symbols:
+        entry = __create_symtab_entry(symbol)
+        __AARCH64_SYMTAB.append(entry)
+
+    for symbol in symbols:
+        entry = __create_symtab_entry(symbol)
+        sym_name = symbol.name if symbol.name != "" else section_names[symbol.shndx]
+        if symbol.shndx < len(__AARCH64_SECTION_NAMES):
+            sct_name = __AARCH64_SECTION_NAMES[symbol.shndx]
+        else:
+            sct_name = ''
+        if (sym_name != '.note.gnu.property' and not sym_name.endswith('.eh_frame')
+                and sct_name != '.note.gnu.property' and not sct_name.endswith('.eh_frame')):
+            if not b_was_symtab_added and entry.info >> 4 != 0:
+                __X86_SYMTAB.append(sym_entr)
+                b_was_symtab_added = True
+                __LAST_LOCAL_SYM = len(__X86_SYMTAB)
+            __X86_SYMTAB.append(entry)
+
+        # https://docs.oracle.com/cd/E19683-01/817-3677/817-3677.pdf page 223
+        if symbol.section and symbol.type.name in ['FUNC', 'OBJECT', 'NOTYPE'] and symbol.shndx != 0:
+            if symbol.section.name not in __SYMBOLS_TO_SECTIONS:
+                __SYMBOLS_TO_SECTIONS[symbol.section.name] = {}
+                __ADDR_TO_SYMBOLS_PER_SECTION[symbol.section.name] = {}
+            __SYMBOLS_TO_SECTIONS[symbol.section.name][symbol.name] = SymbolToSection(
+                symbol.name,
+                symbol.section.name,
+                symbol.value,
+                symbol.type.name
+            )
+            __ADDR_TO_SYMBOLS_PER_SECTION[symbol.section.name][symbol.value] = symbol.name
+    if not b_was_symtab_added:
+        __X86_SYMTAB.append(sym_entr)
+        __LAST_LOCAL_SYM = len(__X86_SYMTAB)
+
+
+def parse_relocations(relocations: lief.ELF.Binary.relocations) -> None:
+    for relocation in relocations:
+        section_name = relocation.section.name
+        if section_name != '.eh_frame':
+            if section_name not in __REL_TABLE:
+                __REL_TABLE[section_name] = {}
+            rel_type = relocation.type.name
+            if rel_type == 'AARCH64_ABS64':
+                rel_type = 'R_X86_64_64'
+            __REL_TABLE[section_name][hex(relocation.address)] = (
+                RelEntry(relocation.address, rel_type, __AARCH64_SYMTAB[relocation.info].name, relocation.addend,
+                         relocation.info))
+
+
+def compile_sections_to_x86(sections: [lief.ELF.Symbol]) -> None:
+    # These sections don't contain code.
+    forbidden_types = ['RELA', 'SYMTAB', 'STRTAB']
+    for section in sections:
+        if section.type.name not in forbidden_types:
+            sec_obj = AsmSection(section.name, section.content)
+            if run_section_convertion(sec_obj):
+                __X86_SECTIONS[section.name] = sec_obj
+
+
+def pack_elf_header(elf_bin: lief.ELF.Header, clean_sctns: list[lief.ELF.Section]) -> bytes:
+    e_ident = b"\x7fELF\x02\x01\x01" + bytes(9)
+    result = struct.pack(
+        '<16sHHIQQQIHHHHHH',
+        e_ident,
+        1,  # REL type
+        62,  # AMD x86-64; #FIXME - wrote this code on my laptop, may get fucked on VM.
+        1,  # current version
+        0,  # entry point; default value
+        elf_bin.program_header_offset,
+        64,  # start of section header table; 64 is a size of the elf header.
+        0,  # flags
+        64,  # elf header size
+        0,  # program header entry size
+        0,  # program header entries count
+        64,  # section header entry sizes; fn based on the readelfs
+        len(clean_sctns),  # section header entries count
+        len(clean_sctns) - 1  # section header string table index; later find it using the stored data.
+    )
+    return result
+
+
+def pack_sht(shstrtab_data: bytes, strtab_data: bytes, clean_sctns: list[lief.ELF.Section],
+             sctn_to_ndx: dict[str, int], x86_smtb_ndx: dict[str, int]) -> list[bytes]:
+    result = []
+    init_offset = 64 + len(clean_sctns) * 64
+    for section in clean_sctns:
+        name_bytes = section.name.encode("utf-8")
+        if section.name == '.symtab':
+            section.size = __SYMTAB_ENTRY_SIZE * len(__X86_SYMTAB)
+        offset = shstrtab_data.find(name_bytes)
+        # https://en.wikipedia.org/wiki/Data_structure_alignment
+        if section.alignment > 1:
+            padding = (section.alignment - (init_offset % section.alignment)) % section.alignment
+            init_offset += padding
+        info = section.information
+        if section.type.name == 'RELA':
+            sect_name = __AARCH64_SYMTAB[info].name
+            info = x86_smtb_ndx[sect_name]
+        elif section.type.name == 'SYMTAB':
+            info = __LAST_LOCAL_SYM
+        section_size = __X86_SECTIONS[section.name].x86_byte_counter if section.name in __X86_SECTIONS else section.size
+        if section.name == '.shstrtab':
+            section_size = len(shstrtab_data)
+        elif section.name == '.strtab':
+            section_size = len(strtab_data)
+        result.append(
+            struct.pack(
+                '<IIQQQQIIQQ',
+                offset,  # name
+                section.type.value,  # type
+                section.flags,  # flags
+                0,  # address; .o files are not yet linked, hence address is zero
+                init_offset,  # offset into the file
+                section_size,
+                # size of the section
+                section_to_ndx['.symtab'] if section.type.name == 'RELA' else (
+                    sctn_to_ndx['.strtab'] if section.type.name == 'SYMTAB' else section.link),  # link
+                info,  # info
+                section.alignment,  # addr align
+                section.entry_size,  # entry size
+            )
+        )
+        init_offset += section_size
+    return result
+
+
+def __pack_rela(section: lief.ELF.Section, x86_smtb_ndx: dict[str, int]) -> [bytes]:
+    res = []
+    rela_name = section.name[5:]
+    for rel_key in __REL_TABLE[rela_name]:
+        rel = __REL_TABLE[rela_name][rel_key]
+        rel_enc = rel_type_map(rel.rel_type)
+        symtab_ndx = x86_smtb_ndx[rel.sym_name]
+        info = symtab_ndx << 32
+        info += rel_enc
+        res.append(
+            struct.pack(
+                '<QQq',
+                rel.offset,
+                info,  # mainly symtab index and relocation type
+                rel.addend,
+            )
+        )
+    return res
+
+
+def __pack_symtab(strtab_data: bytes, sctns_names: list[str]) -> [bytes]:
+    res = []
+    for smb in __X86_SYMTAB:
+        idx = strtab_data.find(smb.name.encode("utf-8") + b'\x00')
+        if idx == -1:
+            idx = 0     # From Sun's: the symbol table entry has no name; from my observation,
+                        # for sections, it will later fetch names from shnstrtab anyway.
+        value_d = smb.value
+        size_d = smb.size
+        if smb.shndx < len(sctns_names):
+            smb_name = sctns_names[smb.shndx]
+            if smb_name in __X86_SECTIONS:
+                if smb.name in __SYMBOLS_TO_SECTIONS[smb_name]:
+                    smb_data = __SYMBOLS_TO_SECTIONS[smb_name][smb.name]
+                    value_d = smb_data.addr
+                    size_d = smb_data.size
+        res.append(
+            struct.pack(
+                '<IBBHQQ',
+                idx,
+                smb.info,
+                smb.other,
+                smb.shndx,
+                value_d,
+                size_d,
+            )
+        )
+    return res
+
+def pack_sections(shstrtab_data: bytes, strtab_data: bytes, clean_sctns: list[lief.ELF.Section],
+                  x86_smtb_ndx: dict[str, int], sctns_names: list[str]) -> list[bytes]:
+    result = []
+    init_offset = 64 + len(clean_sctns) * 64
+    for section in clean_sctns:
+        if section.alignment > 1:
+            padding = (section.alignment - (init_offset % section.alignment)) % section.alignment
+            init_offset += padding
+            if padding > 0:
+                result.append(b'\x00' * padding)
+        if section.name in __X86_SECTIONS:
+            byte_data = [bytes(l) for l in __X86_SECTIONS[section.name].ccdict.values()]
+            for line in byte_data:
+                result.append(
+                    struct.pack(
+                        '<' + str(len(line)) + 'B',
+                        *line
+                    )
+                )
+            init_offset += __X86_SECTIONS[section.name].x86_byte_counter
+        elif section.name.startswith('.rela'):
+            result.extend(__pack_rela(section, x86_smtb_ndx))
+            init_offset += len(__REL_TABLE) * __RELA_ENTRY_SIZE
+        elif section.name == '.symtab':
+            result.extend(__pack_symtab(strtab_data, sctns_names))
+            init_offset += len(__X86_SYMTAB) * __SYMTAB_ENTRY_SIZE
+        elif section.name == '.strtab':
+            result.append(
+                strtab_data
+            )
+            init_offset += len(strtab_data)
+        elif section.name == '.shstrtab':
+            result.append(
+                shstrtab_data
+            )
+            init_offset += len(shstrtab_data)
+        else:
+            # sections that were  untouched by modifications. Just copy them.
+            if len(section.content) > 0:
+                result.append(
+                    struct.pack(
+                        '<' + str(section.size) + 'B',
+                        *section.content
+                    )
+                )
+            init_offset += section.size
+    return result
+
+
+def write_to_file(path: str, data_to_write: list[list[bytes]]) -> None:
+    with open(path, 'wb') as f:
+        for data_type in data_to_write:
+            for data in data_type:
+                f.write(data)
+
+
+# Helper for recreating STRTABs.
+# It helps in reducing the size of STRTABs by utilizing substrings
+def __find_idx(name: str, tab: bytes) -> bytes:
+    idx = tab.find(name.encode("utf-8") + b'\x00')
+    if idx == -1:
+        return name.encode("utf-8") + b'\x00'
+    return b''
+
+
+def create_clean_strtab() -> bytes:
+    res = b'\x00'
+    for symbol in __X86_SYMTAB:
+        if symbol.name not in __AARCH64_SECTION_NAMES:
+            res += __find_idx(symbol.name, res)
+    return res
+
+
+def create_clean_shstrtab(sections) -> bytes:
+    res = b'\x00'
+    for section in sections:
+        res += __find_idx(section.name, res)
+    return res
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 3:
+        raise Exception("Invalid agrs; usage: ./converter <input ET_REL file> <output ET_REL file>")
+    input_f = sys.argv[1]
+    output_f = sys.argv[2]
+    elf = lief.parse(input_f)
+    if not isinstance(elf, lief.ELF.Binary):
+        raise Exception("Provided input is not an ELF file")
+
+    clean_sections, section_names, section_to_ndx = parse_sections(elf)
+    parse_symtab(elf.symbols, section_to_ndx)
+
+    parse_relocations(elf.relocations)
+    compile_sections_to_x86(clean_sections)
+
+    x86_symtab_ndx = {}
+    for i, sym in enumerate(__X86_SYMTAB):
+        x86_symtab_ndx[sym.name] = i
+
+    strtab = create_clean_strtab()
+    shstrtab = create_clean_shstrtab(clean_sections)
+
+    # Packing functions pack data into something writable into
+    # a binary file using "struct" lib.
+    elf_header = pack_elf_header(elf.header, clean_sections)
+    sht_entries = pack_sht(shstrtab, strtab, clean_sections, section_to_ndx, x86_symtab_ndx)
+    sections_code = pack_sections(shstrtab, strtab, clean_sections, x86_symtab_ndx, section_names)
+
+    write_to_file(output_f, [[elf_header], sht_entries, sections_code])

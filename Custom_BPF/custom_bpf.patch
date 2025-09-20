@@ -1,0 +1,1003 @@
+From d4f3e7a7e48a8eb5d92e5d89f6c1988ec1e0e848 Mon Sep 17 00:00:00 2001
+From: GustawB <gustaw.blachowski@gmail.com>
+Date: Fri, 9 May 2025 14:10:37 +0000
+Subject: [PATCH] Solve
+
+---
+ arch/x86/entry/syscalls/syscall_64.tbl |   2 +
+ fs/file_table.c                        |   6 +
+ fs/open.c                              |  23 ++-
+ fs/read_write.c                        | 166 ++++++++++++++++-
+ include/linux/bpf.h                    |   5 +
+ include/linux/bpf_cmprsr.h             |  35 ++++
+ include/linux/bpf_types.h              |   2 +
+ include/linux/fs.h                     |   8 +
+ include/linux/syscalls.h               |  12 +-
+ include/uapi/asm-generic/unistd.h      |   8 +-
+ include/uapi/linux/bpf.h               |   4 +
+ kernel/bpf/Makefile                    |   1 +
+ kernel/bpf/bpf_cmprsr.c                | 239 +++++++++++++++++++++++++
+ kernel/bpf/btf.c                       |   3 +
+ kernel/bpf/syscall.c                   |  26 ++-
+ kernel/bpf/trampoline.c                |   9 +-
+ kernel/bpf/verifier.c                  |   5 +
+ kernel/sys_ni.c                        |   3 +
+ 18 files changed, 546 insertions(+), 11 deletions(-)
+ create mode 100644 include/linux/bpf_cmprsr.h
+ create mode 100644 kernel/bpf/bpf_cmprsr.c
+
+diff --git a/arch/x86/entry/syscalls/syscall_64.tbl b/arch/x86/entry/syscalls/syscall_64.tbl
+index 7093ee21c..22a2b3c09 100644
+--- a/arch/x86/entry/syscalls/syscall_64.tbl
++++ b/arch/x86/entry/syscalls/syscall_64.tbl
+@@ -386,6 +386,8 @@
+ 460	common	lsm_set_self_attr	sys_lsm_set_self_attr
+ 461	common	lsm_list_modules	sys_lsm_list_modules
+ 462 	common  mseal			sys_mseal
++463 common  get_compression_stats       sys_get_compression_stats
++464 common  reset_compression_stats     sys_reset_compression_stats
+ 
+ #
+ # Due to a historical design error, certain syscalls are numbered differently
+diff --git a/fs/file_table.c b/fs/file_table.c
+index eed5ffad9..e242e79ca 100644
+--- a/fs/file_table.c
++++ b/fs/file_table.c
+@@ -175,6 +175,12 @@ static int init_file(struct file *f, int flags, const struct cred *cred)
+ 	 * refcount bumps we should reinitialize the reused file first.
+ 	 */
+ 	atomic_long_set(&f->f_count, 1);
++#ifdef CONFIG_BPF_SYSCALL
++	spin_lock_init(&f->compressor_lock);
++	f->decide = 0;
++	f->bytes_written = 0;
++	f->bytes_compressed = 0;
++#endif
+ 	return 0;
+ }
+ 
+diff --git a/fs/open.c b/fs/open.c
+index 5da4df2f9..e19f4482b 100644
+--- a/fs/open.c
++++ b/fs/open.c
+@@ -13,6 +13,7 @@
+ #include <linux/module.h>
+ #include <linux/tty.h>
+ #include <linux/namei.h>
++#include <linux/cred.h>
+ #include <linux/backing-dev.h>
+ #include <linux/capability.h>
+ #include <linux/securebits.h>
+@@ -33,6 +34,7 @@
+ #include <linux/compat.h>
+ #include <linux/mnt_idmapping.h>
+ #include <linux/filelock.h>
++#include <linux/bpf_cmprsr.h>
+ 
+ #include "internal.h"
+ 
+@@ -1411,16 +1413,35 @@ static long do_sys_openat2(int dfd, const char __user *filename,
+ 		return PTR_ERR(tmp);
+ 
+ 	fd = get_unused_fd_flags(how->flags);
++	struct file *f;
+ 	if (fd >= 0) {
+-		struct file *f = do_filp_open(dfd, tmp, &op);
++		f = do_filp_open(dfd, tmp, &op);
+ 		if (IS_ERR(f)) {
+ 			put_unused_fd(fd);
+ 			fd = PTR_ERR(f);
+ 		} else {
+ 			fd_install(fd, f);
++#ifdef CONFIG_BPF_SYSCALL
++			kuid_t uid;
++			kgid_t gid;
++			struct compress_ctx ctx;
++			int decide;
++
++			current_uid_gid(&uid, &gid);
++			ctx.uid = uid;
++			ctx.gid = gid;
++			unsigned long flags;
++			decide = bpf_compressor_decide(&ctx);
++			if (decide > 0) {
++				spin_lock_irqsave(&f->compressor_lock, flags);
++				f->decide = decide;
++				spin_unlock_irqrestore(&f->compressor_lock, flags);
++			}
++#endif
+ 		}
+ 	}
+ 	putname(tmp);
++
+ 	return fd;
+ }
+ 
+diff --git a/fs/read_write.c b/fs/read_write.c
+index befec0b5c..3e471b979 100644
+--- a/fs/read_write.c
++++ b/fs/read_write.c
+@@ -20,6 +20,7 @@
+ #include <linux/compat.h>
+ #include <linux/mount.h>
+ #include <linux/fs.h>
++#include <linux/bpf_cmprsr.h>
+ #include "internal.h"
+ 
+ #include <linux/uaccess.h>
+@@ -660,9 +661,41 @@ ssize_t kernel_write(struct file *file, const void *buf, size_t count,
+ }
+ EXPORT_SYMBOL(kernel_write);
+ 
++#ifdef CONFIG_BPF_SYSCALL
++static int validate_compression(struct file *file,
++		const char __user *buf, loff_t* pos, ssize_t ret, size_t len)
++{
++	int verify;
++	struct compress_ctx ctx;
++	struct bpf_cmprsr_run_ctx run_ctx;
++	struct bpf_run_ctx *old;
++
++	ctx.offset = *pos;
++	ctx.size = len;
++	run_ctx.buf = buf;
++
++	old = bpf_set_run_ctx(&run_ctx.run_ctx);
++	verify = bpf_compressor_verify(&ctx);
++	bpf_reset_run_ctx(old);
++
++	if (verify < 0)
++		return -EINVAL;
++
++	unsigned long flags;
++	spin_lock_irqsave(&file->compressor_lock, flags);
++	file->bytes_written += ret;
++	file->bytes_compressed += verify;
++	spin_unlock_irqrestore(&file->compressor_lock, flags);
++	return 0;
++}
++#endif /* CONFIG_BPF_SYSCALL */
++
+ ssize_t vfs_write(struct file *file, const char __user *buf, size_t count, loff_t *pos)
+ {
+ 	ssize_t ret;
++#ifdef CONFIG_BPF_SYSCALL
++	loff_t pos_snap = file->f_pos;
++#endif /* CONFIG_BPF_SYSCALL */
+ 
+ 	if (!(file->f_mode & FMODE_WRITE))
+ 		return -EBADF;
+@@ -686,9 +719,19 @@ ssize_t vfs_write(struct file *file, const char __user *buf, size_t count, loff_
+ 	if (ret > 0) {
+ 		fsnotify_modify(file);
+ 		add_wchar(current, ret);
++
++#ifdef CONFIG_BPF_SYSCALL
++	if (file->decide > 0) {
++		int decide = validate_compression(file,
++			buf, &pos_snap, ret, count);
++		if (decide)
++			ret = decide;
++	}
++#endif /* CONFIG_BPF_SYSCALL */
+ 	}
+ 	inc_syscw(current);
+ 	file_end_write(file);
++
+ 	return ret;
+ }
+ 
+@@ -717,6 +760,66 @@ ssize_t ksys_read(unsigned int fd, char __user *buf, size_t count)
+ 	return ret;
+ }
+ 
++#ifdef CONFIG_BPF_SYSCALL
++int ksys_get_compression_stats(int fd, size_t __user * bytes_written,
++								size_t __user * bytes_after_compression)
++{
++	struct fd f = fdget(fd);
++	int res = -EBADF;
++	size_t written_copy;
++	size_t compressed_copy;
++
++	if (fd_file(f)) {
++		struct file* curr_f = fd_file(f);
++		unsigned long flags;
++		spin_lock_irqsave(&curr_f->compressor_lock, flags);
++		written_copy = curr_f->bytes_written;
++		compressed_copy = curr_f->bytes_compressed;
++		spin_unlock_irqrestore(&curr_f->compressor_lock, flags);
++
++		fdput(f);
++
++		int cres = put_user(written_copy, bytes_written);
++		if (!cres)
++			cres = put_user(compressed_copy, bytes_after_compression);
++
++		res = cres;
++	}
++
++	return res;
++}
++
++int ksys_reset_compression_stats(int fd)
++{
++	struct fd f = fdget(fd);
++
++	if (fd_file(f)) {
++		struct file* curr_f = fd_file(f);
++		unsigned long flags;
++		spin_lock_irqsave(&curr_f->compressor_lock, flags);
++		curr_f->bytes_written = 0;
++		curr_f->bytes_compressed = 0;
++		spin_unlock_irqrestore(&curr_f->compressor_lock, flags);
++		fdput(f);
++		return 0;
++	}
++
++	return -EBADF;
++}
++
++SYSCALL_DEFINE3(get_compression_stats, int, fd, size_t __user *,
++	bytes_written, size_t __user *, bytes_after_compression)
++{
++	return ksys_get_compression_stats(fd,
++		bytes_written, bytes_after_compression);
++}
++
++SYSCALL_DEFINE1(reset_compression_stats, int, fd)
++{
++	return ksys_reset_compression_stats(fd);
++}
++#endif
++
+ SYSCALL_DEFINE3(read, unsigned int, fd, char __user *, buf, size_t, count)
+ {
+ 	return ksys_read(fd, buf, count);
+@@ -849,6 +952,9 @@ static ssize_t do_loop_readv_writev(struct file *filp, struct iov_iter *iter,
+ 
+ 	while (iov_iter_count(iter)) {
+ 		ssize_t nr;
++#ifdef CONFIG_BPF_SYSCALL
++		loff_t pos_snap = filp->f_pos;
++#endif /* CONFIG_BPF_SYSCALL */
+ 
+ 		if (type == READ) {
+ 			nr = filp->f_op->read(filp, iter_iov_addr(iter),
+@@ -864,6 +970,18 @@ static ssize_t do_loop_readv_writev(struct file *filp, struct iov_iter *iter,
+ 			break;
+ 		}
+ 		ret += nr;
++#ifdef CONFIG_BPF_SYSCALL
++		if (filp->decide > 0 && nr > 0 && type != READ) {
++			int decide = validate_compression(filp,
++				iter_iov_addr(iter), &pos_snap,
++				nr, iter_iov_len(iter));
++			if (decide) {
++				if (!ret)
++					ret = decide;
++				break;
++			}
++		}
++#endif /* CONFIG_BPF_SYSCALL */
+ 		if (nr != iter_iov_len(iter))
+ 			break;
+ 		iov_iter_advance(iter, nr);
+@@ -1032,6 +1150,38 @@ static ssize_t vfs_readv(struct file *file, const struct iovec __user *vec,
+ 	return ret;
+ }
+ 
++#ifdef CONFIG_BPF_SYSCALL
++static int eval_compression(struct file *file, struct iov_iter *iter,
++							loff_t *pos, ssize_t ret)
++{
++	loff_t pos_snap = file->f_pos;
++	int retval = 0;
++	int first_iter = 1;
++	while (iov_iter_count(iter)) {
++		int len = iter_iov_len(iter);
++		if (len < 0) {
++			retval = -EINVAL;
++			break;
++		}
++		if (first_iter) {
++			retval = validate_compression(file,
++				iter_iov_addr(iter), &pos_snap, ret, len);
++			first_iter = 0;
++		}
++		else
++			retval = validate_compression(file,
++				iter_iov_addr(iter), &pos_snap, 0, len);
++
++		if (retval)
++			break;
++
++		iov_iter_advance(iter, len);
++		pos_snap += len;
++	}
++	return retval;
++}
++#endif /* CONFIG_BPF_SYSCALL */
++
+ static ssize_t vfs_writev(struct file *file, const struct iovec __user *vec,
+ 			  unsigned long vlen, loff_t *pos, rwf_t flags)
+ {
+@@ -1051,6 +1201,11 @@ static ssize_t vfs_writev(struct file *file, const struct iovec __user *vec,
+ 	if (ret < 0)
+ 		return ret;
+ 
++#ifdef CONFIG_BPF_SYSCALL
++	struct iov_iter verify_iter;
++	memcpy(&verify_iter, &iter, sizeof(verify_iter));
++	loff_t pos_snap = *pos;
++#endif /* CONFIG_BPF_SYSCALL */
+ 	tot_len = iov_iter_count(&iter);
+ 	if (!tot_len)
+ 		goto out;
+@@ -1060,8 +1215,17 @@ static ssize_t vfs_writev(struct file *file, const struct iovec __user *vec,
+ 		goto out;
+ 
+ 	file_start_write(file);
+-	if (file->f_op->write_iter)
++	if (file->f_op->write_iter) {
+ 		ret = do_iter_readv_writev(file, &iter, pos, WRITE, flags);
++#ifdef CONFIG_BPF_SYSCALL
++		if (file->decide && ret > 0) {
++			int decide = eval_compression(file,
++				&verify_iter, &pos_snap, ret);
++			if (decide < 0)
++				ret = decide;
++		}
++#endif /* CONFIG_BPF_SYSCALL */
++	}
+ 	else
+ 		ret = do_loop_readv_writev(file, &iter, pos, WRITE, flags);
+ 	if (ret > 0)
+diff --git a/include/linux/bpf.h b/include/linux/bpf.h
+index a7af13f55..0d80c0f65 100644
+--- a/include/linux/bpf.h
++++ b/include/linux/bpf.h
+@@ -2073,6 +2073,11 @@ int bpf_prog_array_copy(struct bpf_prog_array *old_array,
+ 
+ struct bpf_run_ctx {};
+ 
++struct bpf_cmprsr_run_ctx {
++	struct bpf_run_ctx run_ctx;
++	const char __user *buf;
++};
++
+ struct bpf_cg_run_ctx {
+ 	struct bpf_run_ctx run_ctx;
+ 	const struct bpf_prog_array_item *prog_item;
+diff --git a/include/linux/bpf_cmprsr.h b/include/linux/bpf_cmprsr.h
+new file mode 100644
+index 000000000..6c8d5bf0f
+--- /dev/null
++++ b/include/linux/bpf_cmprsr.h
+@@ -0,0 +1,35 @@
++#ifndef __LINUX_BPF_COMPRESSOR_H
++#define __LINUX_BPF_COMPRESSOR_H
++
++#include <linux/bpf.h>
++#include <linux/errno.h>
++#include <linux/jump_label.h>
++#include <linux/percpu.h>
++#include <linux/types.h>
++#include <linux/mutex.h>
++#include <uapi/linux/bpf.h>
++#include <linux/uidgid_types.h>
++
++struct compress_ctx {
++        union {
++                struct {
++                        loff_t offset;
++                        size_t size;
++                };
++                struct {
++                        kuid_t uid;
++                        kgid_t gid;
++                };
++        };
++};
++
++#ifdef CONFIG_BPF_SYSCALL
++int bpf_compressor_decide(struct compress_ctx *ctx);
++int bpf_compressor_verify(struct compress_ctx *ctx);
++
++const struct bpf_func_proto *
++cmprsr_attach_func_proto(enum bpf_func_id func_id,
++    const struct bpf_prog *prog);
++#endif /* CONFIG_BPF_SYSCALL */
++
++#endif /* __LINUX_BPF_COMPRESSOR_H */
+diff --git a/include/linux/bpf_types.h b/include/linux/bpf_types.h
+index fa78f49d4..fdda97d2e 100644
+--- a/include/linux/bpf_types.h
++++ b/include/linux/bpf_types.h
+@@ -1,6 +1,8 @@
+ /* SPDX-License-Identifier: GPL-2.0 */
+ /* internal file - do not include directly */
+ 
++BPF_PROG_TYPE(BPF_PROG_TYPE_COMPRESSOR, cmprsr,
++		  struct compress_ctx, struct compress_ctx)
+ #ifdef CONFIG_NET
+ BPF_PROG_TYPE(BPF_PROG_TYPE_SOCKET_FILTER, sk_filter,
+ 	      struct __sk_buff, struct sk_buff)
+diff --git a/include/linux/fs.h b/include/linux/fs.h
+index 4b5cad44a..ba72b9ca6 100644
+--- a/include/linux/fs.h
++++ b/include/linux/fs.h
+@@ -47,6 +47,7 @@
+ #include <linux/rw_hint.h>
+ 
+ #include <asm/byteorder.h>
++#include <asm/spinlock.h>
+ #include <uapi/linux/fs.h>
+ 
+ struct backing_dev_info;
+@@ -1066,6 +1067,13 @@ struct file {
+ 		freeptr_t		f_freeptr;
+ 	};
+ 	/* --- cacheline 3 boundary (192 bytes) --- */
++
++#ifdef CONFIG_BPF_SYSCALL
++	spinlock_t compressor_lock;
++	int decide;
++	size_t bytes_written;
++	size_t bytes_compressed;
++#endif
+ } __randomize_layout
+   __attribute__((aligned(4)));	/* lest something weird decides that 2 is OK */
+ 
+diff --git a/include/linux/syscalls.h b/include/linux/syscalls.h
+index 575810492..ff52ee0fe 100644
+--- a/include/linux/syscalls.h
++++ b/include/linux/syscalls.h
+@@ -822,6 +822,12 @@ asmlinkage long sys_remap_file_pages(unsigned long start, unsigned long size,
+ 			unsigned long prot, unsigned long pgoff,
+ 			unsigned long flags);
+ asmlinkage long sys_mseal(unsigned long start, size_t len, unsigned long flags);
++#ifdef CONFIG_BPF_SYSCALL
++asmlinkage long sys_get_compression_stats(int fd,
++			size_t __user * bytes_written,
++			size_t __user * bytes_after_compression);
++asmlinkage long sys_reset_compression_stats(int fd);
++#endif
+ asmlinkage long sys_mbind(unsigned long start, unsigned long len,
+ 				unsigned long mode,
+ 				const unsigned long __user *nmask,
+@@ -1186,7 +1192,6 @@ asmlinkage long sys_mmap_pgoff(unsigned long addr, unsigned long len,
+ 			unsigned long fd, unsigned long pgoff);
+ asmlinkage long sys_old_mmap(struct mmap_arg_struct __user *arg);
+ 
+-
+ /*
+  * Not a real system call, but a placeholder for syscalls which are
+  * not implemented -- see kernel/sys_ni.c
+@@ -1202,6 +1207,11 @@ asmlinkage long sys_ni_posix_timers(void);
+  * Instead, use one of the functions which work equivalently, such as
+  * the ksys_xyzyyz() functions prototyped below.
+  */
++#ifdef CONFIG_BPF_SYSCALL
++int ksys_get_compression_stats(int fd, size_t __user * bytes_written,
++	size_t __user * bytes_after_compression);
++int ksys_reset_compression_stats(int fd);
++#endif
+ ssize_t ksys_write(unsigned int fd, const char __user *buf, size_t count);
+ int ksys_fchown(unsigned int fd, uid_t user, gid_t group);
+ ssize_t ksys_read(unsigned int fd, char __user *buf, size_t count);
+diff --git a/include/uapi/asm-generic/unistd.h b/include/uapi/asm-generic/unistd.h
+index 5bf6148ca..0e41e5089 100644
+--- a/include/uapi/asm-generic/unistd.h
++++ b/include/uapi/asm-generic/unistd.h
+@@ -841,8 +841,14 @@ __SYSCALL(__NR_lsm_list_modules, sys_lsm_list_modules)
+ #define __NR_mseal 462
+ __SYSCALL(__NR_mseal, sys_mseal)
+ 
++#define __NR_get_compression_stats 463
++__SYSCALL(__NR_get_compression_stats, sys_get_compression_stats)
++
++#define __NR_reset_compression_stats 464
++__SYSCALL(__NR_reset_compression_stats, sys_reset_compression_stats)
++
+ #undef __NR_syscalls
+-#define __NR_syscalls 463
++#define __NR_syscalls 465
+ 
+ /*
+  * 32 bit systems traditionally used different
+diff --git a/include/uapi/linux/bpf.h b/include/uapi/linux/bpf.h
+index 4a939c90d..679df7721 100644
+--- a/include/uapi/linux/bpf.h
++++ b/include/uapi/linux/bpf.h
+@@ -1055,6 +1055,7 @@ enum bpf_prog_type {
+ 	BPF_PROG_TYPE_SK_LOOKUP,
+ 	BPF_PROG_TYPE_SYSCALL, /* a program that can execute syscalls */
+ 	BPF_PROG_TYPE_NETFILTER,
++	BPF_PROG_TYPE_COMPRESSOR,
+ 	__MAX_BPF_PROG_TYPE
+ };
+ 
+@@ -1116,6 +1117,7 @@ enum bpf_attach_type {
+ 	BPF_NETKIT_PRIMARY,
+ 	BPF_NETKIT_PEER,
+ 	BPF_TRACE_KPROBE_SESSION,
++	BPF_COMPRESSOR,
+ 	__MAX_BPF_ATTACH_TYPE
+ };
+ 
+@@ -6010,6 +6012,8 @@ union bpf_attr {
+ 	FN(user_ringbuf_drain, 209, ##ctx)		\
+ 	FN(cgrp_storage_get, 210, ##ctx)		\
+ 	FN(cgrp_storage_delete, 211, ##ctx)		\
++	FN(copy_from_buffer, 212, ##ctx)		\
++	FN(lzo_compress, 213, ##ctx)			\
+ 	/* */
+ 
+ /* backwards-compatibility macros for users of __BPF_FUNC_MAPPER that don't
+diff --git a/kernel/bpf/Makefile b/kernel/bpf/Makefile
+index 9b9c151b5..2d1e42916 100644
+--- a/kernel/bpf/Makefile
++++ b/kernel/bpf/Makefile
+@@ -15,6 +15,7 @@ obj-${CONFIG_BPF_LSM}	  += bpf_inode_storage.o
+ obj-$(CONFIG_BPF_SYSCALL) += disasm.o mprog.o
+ obj-$(CONFIG_BPF_JIT) += trampoline.o
+ obj-$(CONFIG_BPF_SYSCALL) += btf.o memalloc.o
++obj-$(CONFIG_BPF_SYSCALL) += bpf_cmprsr.o
+ ifeq ($(CONFIG_MMU)$(CONFIG_64BIT),yy)
+ obj-$(CONFIG_BPF_SYSCALL) += arena.o
+ endif
+diff --git a/kernel/bpf/bpf_cmprsr.c b/kernel/bpf/bpf_cmprsr.c
+new file mode 100644
+index 000000000..d7d22ecc4
+--- /dev/null
++++ b/kernel/bpf/bpf_cmprsr.c
+@@ -0,0 +1,239 @@
++#include <linux/kernel.h>
++#include <linux/atomic.h>
++#include <linux/filter.h>
++#include <linux/slab.h>
++#include <linux/sysctl.h>
++#include <linux/string.h>
++#include <linux/bpf.h>
++#include <linux/btf_ids.h>
++#include <linux/bpf_verifier.h>
++#include <linux/bpf_cmprsr.h>
++#include <asm/uaccess.h>
++#include <linux/lzo.h>
++#include <linux/slab.h>
++#include <linux/uio.h>
++
++int bpf_compressor_decide(struct compress_ctx *ctx)
++{
++        return 0;
++}
++
++int bpf_compressor_verify(struct compress_ctx *ctx)
++{
++        return 0;
++}
++
++BTF_SET_START(bpf_cmprsr_decide_hook)
++BTF_ID(func, bpf_compressor_decide)
++BTF_SET_END(bpf_cmprsr_decide_hook)
++
++BTF_SET_START(bpf_cmprsr_verify_hook)
++BTF_ID(func, bpf_compressor_verify)
++BTF_SET_END(bpf_cmprsr_verify_hook)
++
++BPF_CALL_4(bpf_copy_from_buffer, void*, ctx, unsigned long, offset,
++            void*, ptr, unsigned long, size)
++{
++        struct compress_ctx *ctx_cast = (struct compress_ctx*)ctx;
++        const struct bpf_cmprsr_run_ctx *run_ctx;
++        run_ctx = container_of(current->bpf_ctx,
++            struct bpf_cmprsr_run_ctx, run_ctx);
++        if (!run_ctx)
++                return -EINVAL;
++
++        if (offset > ctx_cast->size)
++                return -EINVAL;
++
++        const char __user *buf = run_ctx->buf;
++        unsigned long local_size = min(size, ctx_cast->size);
++
++        int res = copy_from_user(ptr, buf + offset, local_size);
++        if (res)
++                return -EINVAL;
++        return 0;
++}
++
++const struct bpf_func_proto bpf_copy_from_buffer_proto =
++{
++        .func = bpf_copy_from_buffer,
++        .gpl_only = false,
++        .might_sleep = true,
++        .ret_type = RET_INTEGER,
++        .arg1_type	= ARG_PTR_TO_CTX,
++        .arg2_type	= ARG_ANYTHING,
++        .arg3_type	= ARG_PTR_TO_MEM,
++        .arg4_type	= ARG_CONST_SIZE,
++};
++
++BPF_CALL_1(bpf_lzo_compress, void*, ctx)
++{
++        int ret = -EINVAL;
++        unsigned char* dest = NULL;
++        unsigned char* buf = NULL;
++
++        struct compress_ctx *ctx_cast = (struct compress_ctx*)ctx;
++        const struct bpf_cmprsr_run_ctx *run_ctx;
++        run_ctx = container_of(current->bpf_ctx,
++            struct bpf_cmprsr_run_ctx, run_ctx);
++        if (!run_ctx)
++                return -EINVAL;
++
++        void *wrkmem = kmalloc(LZO1X_1_MEM_COMPRESS, GFP_KERNEL);
++        if (!wrkmem)
++                return -ENOMEM;
++
++        buf = kmalloc(ctx_cast->size, GFP_KERNEL);
++        if (!buf) {
++                ret = -ENOMEM;
++                goto free_buf;
++        }
++
++        int cres = copy_from_user(buf, run_ctx->buf, ctx_cast->size);
++        if (cres) {
++                ret = -EFAULT;
++                goto free_buf;
++        }
++
++        size_t dst_len = lzo1x_worst_compress(ctx_cast->size);
++        dest = kmalloc(dst_len * sizeof(char), GFP_KERNEL);
++        if (!dest) {
++                ret = -ENOMEM;
++                goto free_buf;
++        }
++        int res = lzo1x_1_compress(buf,
++            ctx_cast->size, dest, &dst_len, wrkmem);
++        if (res) {
++                ret = -EINVAL;
++                goto free_dest;
++        }
++        ret = (int)dst_len;
++
++free_dest:
++        kfree(dest);
++free_buf:
++        kfree(buf);
++        kfree(wrkmem);
++        return ret;
++}
++
++const struct bpf_func_proto bpf_lzo_compress_proto =
++{
++        .func = bpf_lzo_compress,
++        .gpl_only = false,
++        .might_sleep = true,
++        .ret_type = RET_INTEGER,
++        .arg1_type	= ARG_PTR_TO_CTX,
++};
++
++const struct bpf_func_proto *
++cmprsr_attach_func_proto(enum bpf_func_id func_id, const struct bpf_prog *prog)
++{
++        if (btf_id_set_contains(&bpf_cmprsr_verify_hook,
++                                prog->aux->attach_btf_id)) {
++                switch (func_id) {
++                case BPF_FUNC_copy_from_buffer:
++                        return &bpf_copy_from_buffer_proto;
++                case BPF_FUNC_lzo_compress:
++                        return &bpf_lzo_compress_proto;
++                default:
++                        return NULL;
++                }
++        } else {
++                return NULL;
++        }
++}
++
++static const struct bpf_func_proto *
++cmprsr_func_proto(enum bpf_func_id func_id, const struct bpf_prog *prog)
++{
++        const struct bpf_func_proto *func_proto;
++
++        func_proto = cmprsr_attach_func_proto(func_id, prog);
++        if (func_proto)
++                return func_proto;
++        else if (func_id == BPF_FUNC_get_current_uid_gid)
++                return &bpf_get_current_uid_gid_proto;
++        else if (func_id == BPF_FUNC_get_current_pid_tgid)
++                return &bpf_get_current_pid_tgid_proto;
++
++        return bpf_base_func_proto(func_id, prog);
++}
++
++static bool cmprsr_is_valid_access(int off, int size,
++                                    enum bpf_access_type type,
++                                    const struct bpf_prog *prog,
++                                    struct bpf_insn_access_aux *info)
++{
++        const int size_default = sizeof(loff_t);
++
++        if (off < 0 || off >= sizeof(struct compress_ctx))
++                return false;
++        if (off % size != 0)
++                return false;
++        if (type != BPF_READ)
++                return false;
++
++        switch (off) {
++        case bpf_ctx_range(struct compress_ctx, uid):
++                bpf_ctx_record_field_size(info, size);
++                if (!bpf_ctx_narrow_access_ok(off, size, size_default))
++                        return false;
++                break;
++        case bpf_ctx_range(struct compress_ctx, gid):
++                bpf_ctx_record_field_size(info, size);
++                if (!bpf_ctx_narrow_access_ok(off, size, size_default))
++                        return false;
++                break;
++        default:
++                return false;
++        }
++
++        return true;
++}
++
++static u32 cmprsr_convert_ctx_access(enum bpf_access_type type,
++                                        const struct bpf_insn *si,
++                                        struct bpf_insn *insn_buf,
++                                        struct bpf_prog *prog,
++                                        u32 *target_size)
++{
++        struct bpf_insn *insn = insn_buf;
++
++        switch (si->off) {
++        case offsetof(struct compress_ctx, uid):
++                *insn++ = BPF_LDX_MEM(
++                    BPF_SIZE(si->code), si->dst_reg, si->src_reg,
++                    bpf_target_off(struct compress_ctx, uid,
++                            sizeof_field(struct compress_ctx,
++                                    uid),
++                            target_size));
++                break;
++        case offsetof(struct compress_ctx, gid):
++                *insn++ = BPF_LDX_MEM(
++                    BPF_SIZE(si->code), si->dst_reg, si->src_reg,
++                    bpf_target_off(struct compress_ctx, gid,
++                            sizeof_field(struct compress_ctx,
++                                    gid),
++                            target_size));
++                break;
++        }
++        return insn - insn_buf;
++}
++
++static int cmprsr_get_prologue(struct bpf_insn *insn_buf,
++                                bool direct_write,
++                                const struct bpf_prog *prog)
++{
++	    return 0;
++}
++
++const struct bpf_prog_ops cmprsr_prog_ops =
++{};
++
++const struct bpf_verifier_ops cmprsr_verifier_ops =
++{
++        .get_func_proto	    = cmprsr_func_proto,
++        .is_valid_access    = cmprsr_is_valid_access,
++        .convert_ctx_access	= cmprsr_convert_ctx_access,
++        .gen_prologue	    = cmprsr_get_prologue,
++};
+diff --git a/kernel/bpf/btf.c b/kernel/bpf/btf.c
+index 41d20b719..da896fef5 100644
+--- a/kernel/bpf/btf.c
++++ b/kernel/bpf/btf.c
+@@ -26,6 +26,7 @@
+ #include <linux/bsearch.h>
+ #include <linux/kobject.h>
+ #include <linux/sysfs.h>
++#include <linux/bpf_cmprsr.h>
+ 
+ #include <net/netfilter/nf_bpf_link.h>
+ 
+@@ -6388,6 +6389,8 @@ static bool prog_args_trusted(const struct bpf_prog *prog)
+ 		return atype == BPF_TRACE_RAW_TP || atype == BPF_TRACE_ITER;
+ 	case BPF_PROG_TYPE_LSM:
+ 		return bpf_lsm_is_trusted(prog);
++		case BPF_PROG_TYPE_COMPRESSOR:
++			return true;
+ 	case BPF_PROG_TYPE_STRUCT_OPS:
+ 		return true;
+ 	default:
+diff --git a/kernel/bpf/syscall.c b/kernel/bpf/syscall.c
+index 368ae8d23..fed674f77 100644
+--- a/kernel/bpf/syscall.c
++++ b/kernel/bpf/syscall.c
+@@ -3,6 +3,7 @@
+  */
+ #include <linux/bpf.h>
+ #include <linux/bpf-cgroup.h>
++#include <linux/bpf_cmprsr.h>
+ #include <linux/bpf_trace.h>
+ #include <linux/bpf_lirc.h>
+ #include <linux/bpf_verifier.h>
+@@ -2488,6 +2489,7 @@ bpf_prog_load_check_attach(enum bpf_prog_type prog_type,
+ 		switch (prog_type) {
+ 		case BPF_PROG_TYPE_TRACING:
+ 		case BPF_PROG_TYPE_LSM:
++		case BPF_PROG_TYPE_COMPRESSOR:
+ 		case BPF_PROG_TYPE_STRUCT_OPS:
+ 		case BPF_PROG_TYPE_EXT:
+ 			break;
+@@ -2569,6 +2571,10 @@ bpf_prog_load_check_attach(enum bpf_prog_type prog_type,
+ 		if (expected_attach_type == BPF_NETFILTER)
+ 			return 0;
+ 		return -EINVAL;
++	case BPF_PROG_TYPE_COMPRESSOR:
++		if (expected_attach_type == BPF_COMPRESSOR)
++			return 0;
++		return -EINVAL;
+ 	case BPF_PROG_TYPE_SYSCALL:
+ 	case BPF_PROG_TYPE_EXT:
+ 		if (expected_attach_type)
+@@ -3320,6 +3326,12 @@ static int bpf_tracing_prog_attach(struct bpf_prog *prog,
+ 			goto out_put_prog;
+ 		}
+ 		break;
++	case BPF_PROG_TYPE_COMPRESSOR:
++		if (prog->expected_attach_type != BPF_COMPRESSOR) {
++			err = -EINVAL;
++			goto out_put_prog;
++		}
++		break;
+ 	default:
+ 		err = -EINVAL;
+ 		goto out_put_prog;
+@@ -3361,7 +3373,6 @@ static int bpf_tracing_prog_attach(struct bpf_prog *prog,
+ 		      &bpf_tracing_link_lops, prog);
+ 	link->attach_type = prog->expected_attach_type;
+ 	link->link.cookie = bpf_cookie;
+-
+ 	mutex_lock(&prog->aux->dst_mutex);
+ 
+ 	/* There are a few possible cases here:
+@@ -3394,7 +3405,8 @@ static int bpf_tracing_prog_attach(struct bpf_prog *prog,
+ 		 * re-attach in separate code path.
+ 		 */
+ 		if (prog->type != BPF_PROG_TYPE_TRACING &&
+-		    prog->type != BPF_PROG_TYPE_LSM) {
++		    prog->type != BPF_PROG_TYPE_LSM &&
++			prog->type != BPF_PROG_TYPE_COMPRESSOR) {
+ 			err = -EINVAL;
+ 			goto out_unlock;
+ 		}
+@@ -3817,6 +3829,7 @@ static int bpf_raw_tp_link_attach(struct bpf_prog *prog,
+ 	case BPF_PROG_TYPE_TRACING:
+ 	case BPF_PROG_TYPE_EXT:
+ 	case BPF_PROG_TYPE_LSM:
++	case BPF_PROG_TYPE_COMPRESSOR:
+ 		if (user_tp_name)
+ 			/* The attach point for this category of programs
+ 			 * should be specified via btf_id during program load.
+@@ -3883,11 +3896,9 @@ static int bpf_raw_tracepoint_open(const union bpf_attr *attr)
+ 
+ 	if (CHECK_ATTR(BPF_RAW_TRACEPOINT_OPEN))
+ 		return -EINVAL;
+-
+ 	prog = bpf_prog_get(attr->raw_tracepoint.prog_fd);
+ 	if (IS_ERR(prog))
+ 		return PTR_ERR(prog);
+-
+ 	tp_name = u64_to_user_ptr(attr->raw_tracepoint.name);
+ 	cookie = attr->raw_tracepoint.cookie;
+ 	fd = bpf_raw_tp_link_attach(prog, tp_name, cookie);
+@@ -3964,6 +3975,8 @@ attach_type_to_prog_type(enum bpf_attach_type attach_type)
+ 	case BPF_NETKIT_PRIMARY:
+ 	case BPF_NETKIT_PEER:
+ 		return BPF_PROG_TYPE_SCHED_CLS;
++	case BPF_COMPRESSOR:
++		return BPF_PROG_TYPE_COMPRESSOR;
+ 	default:
+ 		return BPF_PROG_TYPE_UNSPEC;
+ 	}
+@@ -4028,6 +4041,10 @@ static int bpf_prog_attach_check_attach_type(const struct bpf_prog *prog,
+ 		    attach_type != BPF_NETKIT_PEER)
+ 			return -EINVAL;
+ 		return 0;
++	case BPF_PROG_TYPE_COMPRESSOR:
++		if (attach_type != BPF_COMPRESSOR)
++			return -EINVAL;
++		return 0;
+ 	default:
+ 		ptype = attach_type_to_prog_type(attach_type);
+ 		if (ptype == BPF_PROG_TYPE_UNSPEC || ptype != prog->type)
+@@ -4062,6 +4079,7 @@ static int bpf_prog_attach(const union bpf_attr *attr)
+ 	ptype = attach_type_to_prog_type(attr->attach_type);
+ 	if (ptype == BPF_PROG_TYPE_UNSPEC)
+ 		return -EINVAL;
++
+ 	if (bpf_mprog_supported(ptype)) {
+ 		if (attr->attach_flags & ~BPF_F_ATTACH_MASK_MPROG)
+ 			return -EINVAL;
+diff --git a/kernel/bpf/trampoline.c b/kernel/bpf/trampoline.c
+index ecdd26605..77c1f146b 100644
+--- a/kernel/bpf/trampoline.c
++++ b/kernel/bpf/trampoline.c
+@@ -569,7 +569,8 @@ static int __bpf_trampoline_link_prog(struct bpf_tramp_link *link,
+ 		/* Cannot attach extension if fentry/fexit are in use. */
+ 		if (cnt)
+ 			return -EBUSY;
+-		err = bpf_freplace_check_tgt_prog(tgt_prog);
++		if (link->link.prog->type != BPF_PROG_TYPE_COMPRESSOR)
++			err = bpf_freplace_check_tgt_prog(tgt_prog);
+ 		if (err)
+ 			return err;
+ 		tr->extension_prog = link->link.prog;
+@@ -623,8 +624,10 @@ static int __bpf_trampoline_unlink_prog(struct bpf_tramp_link *link,
+ 		err = bpf_arch_text_poke(tr->func.addr, BPF_MOD_JUMP,
+ 					 tr->extension_prog->bpf_func, NULL);
+ 		tr->extension_prog = NULL;
+-		guard(mutex)(&tgt_prog->aux->ext_mutex);
+-		tgt_prog->aux->is_extended = false;
++		if (link->link.prog->type != BPF_PROG_TYPE_COMPRESSOR) {
++			guard(mutex)(&tgt_prog->aux->ext_mutex);
++			tgt_prog->aux->is_extended = false;
++		}
+ 		return err;
+ 	}
+ 	hlist_del_init(&link->tramp_hlist);
+diff --git a/kernel/bpf/verifier.c b/kernel/bpf/verifier.c
+index 4c486a0bf..f7fc7653c 100644
+--- a/kernel/bpf/verifier.c
++++ b/kernel/bpf/verifier.c
+@@ -22085,6 +22085,7 @@ int bpf_check_attach_target(struct bpf_verifier_log *log,
+ 	case BPF_MODIFY_RETURN:
+ 	case BPF_LSM_MAC:
+ 	case BPF_LSM_CGROUP:
++	case BPF_COMPRESSOR:
+ 	case BPF_TRACE_FENTRY:
+ 	case BPF_TRACE_FEXIT:
+ 		if (!btf_type_is_func(t)) {
+@@ -22164,6 +22165,8 @@ int bpf_check_attach_target(struct bpf_verifier_log *log,
+ 				if (bpf_lsm_is_sleepable_hook(btf_id))
+ 					ret = 0;
+ 				break;
++			case BPF_PROG_TYPE_COMPRESSOR:
++				ret = 0;
+ 			default:
+ 				break;
+ 			}
+@@ -22231,6 +22234,7 @@ static bool can_be_sleepable(struct bpf_prog *prog)
+ 		}
+ 	}
+ 	return prog->type == BPF_PROG_TYPE_LSM ||
++		   prog->type == BPF_PROG_TYPE_COMPRESSOR ||
+ 	       prog->type == BPF_PROG_TYPE_KPROBE /* only for uprobes */ ||
+ 	       prog->type == BPF_PROG_TYPE_STRUCT_OPS;
+ }
+@@ -22263,6 +22267,7 @@ static int check_attach_btf_id(struct bpf_verifier_env *env)
+ 
+ 	if (prog->type != BPF_PROG_TYPE_TRACING &&
+ 	    prog->type != BPF_PROG_TYPE_LSM &&
++		prog->type != BPF_PROG_TYPE_COMPRESSOR &&
+ 	    prog->type != BPF_PROG_TYPE_EXT)
+ 		return 0;
+ 
+diff --git a/kernel/sys_ni.c b/kernel/sys_ni.c
+index c00a86931..953374072 100644
+--- a/kernel/sys_ni.c
++++ b/kernel/sys_ni.c
+@@ -392,3 +392,6 @@ COND_SYSCALL(setuid16);
+ COND_SYSCALL(rseq);
+ 
+ COND_SYSCALL(uretprobe);
++
++COND_SYSCALL(get_compression_stats);
++COND_SYSCALL(reset_compression_stats);
+-- 
+2.39.5
+
